@@ -79,7 +79,7 @@ def get_common_lists():
 @app.route("/", methods=["GET", "POST"])
 def index():
     if request.method == "POST":
-        # Full transaction logic at entry time (with vehicle upsert)
+        # Collect form data and delegate all business logic to the DB stored procedure
         plate_no = request.form.get("plate_no", "").strip().upper()
         type_id = request.form.get("type_id")
         start_booth_id = request.form.get("start_booth_id")
@@ -89,46 +89,32 @@ def index():
         if not plate_no or not type_id or not start_booth_id or not destination_plaza_id or not payment_mode:
             return redirect(url_for("index", error="All fields are required"))
 
-        # Ensure start booth and destination plaza exist
-        start_booth = query_one("SELECT booth_id, plaza_id FROM TOLL_BOOTH WHERE booth_id = %s", (start_booth_id,))
-        if not start_booth:
-            return redirect(url_for("index", error="Invalid start booth selected."))
-        dest_plaza = query_one("SELECT plaza_id FROM TOLL_PLAZA WHERE plaza_id = %s", (destination_plaza_id,))
-        if not dest_plaza:
-            return redirect(url_for("index", error="Invalid destination plaza selected."))
+        conn = None
+        try:
+            conn = get_connection()
+            cur = conn.cursor()
+            # sp_LogNewTransaction(plate_no, type_id, start_booth_id, destination_plaza_id, payment_mode)
+            cur.callproc(
+                "sp_LogNewTransaction",
+                (
+                    plate_no,
+                    int(type_id),
+                    int(start_booth_id),
+                    int(destination_plaza_id),
+                    payment_mode,
+                ),
+            )
+            conn.commit()
+            cur.close()
+        except Error as e:
+            # Bubble up DB/trigger/procedure errors to the UI
+            msg = getattr(e, "msg", str(e))
+            return redirect(url_for("index", error=f"Database error: {msg}"))
+        finally:
+            if conn:
+                conn.close()
 
-        # Upsert vehicle with type
-        execute(
-            """
-            INSERT INTO VEHICLE (plate_no, type_id)
-            VALUES (%s, %s)
-            ON DUPLICATE KEY UPDATE type_id = VALUES(type_id)
-            """,
-            (plate_no, type_id),
-        )
-
-        # Fare lookup
-        fare_row = query_one(
-            """
-            SELECT fare FROM FARE_RULES
-            WHERE start_plaza_id = %s AND destination_plaza_id = %s AND type_id = %s
-            """,
-            (start_booth["plaza_id"], destination_plaza_id, type_id),
-        )
-        if not fare_row:
-            return redirect(url_for("index", error="Fare rule not found for selected route and vehicle type."))
-
-        fare_amount = fare_row["fare"]
-
-        # Insert completed transaction
-        execute(
-            """
-            INSERT INTO TOLL_TRANSACTION (plate_no, entry_time, start_booth_id, destination_plaza_id, payment_mode, fare_amount)
-            VALUES (%s, NOW(), %s, %s, %s, %s)
-            """,
-            (plate_no, start_booth_id, destination_plaza_id, payment_mode, fare_amount),
-        )
-        return redirect(url_for("index", success="Transaction logged and payment received."))
+        return redirect(url_for("index", success="Transaction logged successfully."))
 
     # GET: show Live Toll Entry form
     vehicle_types, plazas, booths = get_common_lists()
@@ -298,13 +284,28 @@ def fares():
         fare = request.form.get("fare")
         if not start_plaza_id or not destination_plaza_id or not type_id or not fare:
             return redirect(url_for("fares", error="Start plaza, destination plaza, vehicle type and fare are required"))
+        conn = None
         try:
-            execute(
-                "INSERT INTO FARE_RULES (start_plaza_id, destination_plaza_id, type_id, fare) VALUES (%s, %s, %s, %s)",
-                (start_plaza_id, destination_plaza_id, type_id, fare),
+            conn = get_connection()
+            cur = conn.cursor()
+            # sp_AddNewFareRule(start_plaza_id, dest_plaza_id, type_id, fare)
+            cur.callproc(
+                "sp_AddNewFareRule",
+                (
+                    int(start_plaza_id),
+                    int(destination_plaza_id),
+                    int(type_id),
+                    float(fare),
+                ),
             )
+            conn.commit()
+            cur.close()
         except Error as e:
-            return redirect(url_for("fares", error=f"Error adding fare: {e.msg if hasattr(e, 'msg') else str(e)}"))
+            msg = getattr(e, "msg", str(e))
+            return redirect(url_for("fares", error=f"Error adding fare: {msg}"))
+        finally:
+            if conn:
+                conn.close()
         return redirect(url_for("fares", success="Fare rule added"))
 
     rows = query_all(

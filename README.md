@@ -1,6 +1,6 @@
-# Toll Plaza Management System (Pre-Paid, Point-to-Point)
+# Toll Plaza Management System (DB-driven: Stored Procedures & Triggers)
 
-A Flask + MySQL web application to manage toll transactions. Operators log a complete, pre-paid transaction in one step. Fare is calculated immediately from Start Plaza → Destination Plaza based on vehicle type.
+A Flask + MySQL web application to manage toll transactions. Operators log a complete, pre-paid transaction in one step. Business logic (vehicle upsert, fare calculation, validation, audit) lives in MySQL via Stored Procedures, Functions, and Triggers. The Flask app simply calls the procedures.
 
 ## Tech stack
 - Backend: Flask (Python)
@@ -29,8 +29,8 @@ toll-plaza-project/
 
 ## Features
 - Single-screen, pre-paid transaction logging.
-- Vehicle upsert: operator selects the vehicle type; backend inserts or updates `VEHICLE` automatically.
-- Fare calculation from `FARE_RULES (start_plaza_id, destination_plaza_id, type_id)`.
+- DB-driven logic: stored procedures create/update the vehicle, compute the fare, and insert the transaction; triggers validate and audit.
+- Fare rules managed in-app; updates are audited by a trigger.
 - Admin pages for Plazas, Booths, Fare Rules, and Staff.
 - Transactions list with filters.
 
@@ -53,95 +53,26 @@ DB_PASSWORD=your_mysql_password
 DB_NAME=toll_plaza_db
 ```
 
-## Database schema (DDL)
-This app expects the following tables. Create the database and tables before running:
+## Database setup (schema + procedures + triggers)
+This application uses advanced DB objects. Run your combined SQL script (schema, seed data, functions, procedures, triggers) in MySQL first. The script you provided creates and seeds:
 
-```sql
-CREATE DATABASE IF NOT EXISTS toll_plaza_db;
-USE toll_plaza_db;
+Tables
+- VEHICLE_TYPE, TOLL_PLAZA, TOLL_BOOTH, STAFF, VEHICLE, FARE_RULES, TOLL_TRANSACTION
+- FARE_RULES_AUDIT (audit table for fare changes)
 
-CREATE TABLE IF NOT EXISTS VEHICLE_TYPE (
-    type_id INT PRIMARY KEY AUTO_INCREMENT,
-    type_name VARCHAR(50) NOT NULL UNIQUE
-);
+Functions
+- fn_GetStartPlazaID(booth_id): returns the plaza_id for a booth
+- fn_GetFare(start_plaza_id, dest_plaza_id, type_id): returns fare amount
 
-CREATE TABLE IF NOT EXISTS TOLL_PLAZA (
-    plaza_id INT PRIMARY KEY AUTO_INCREMENT,
-    name VARCHAR(100) NOT NULL,
-    location VARCHAR(255) NOT NULL
-);
+Procedures
+- sp_LogNewTransaction(plate_no, type_id, start_booth_id, destination_plaza_id, payment_mode): upserts vehicle, computes fare, inserts transaction
+- sp_AddNewFareRule(start_plaza_id, dest_plaza_id, type_id, fare): safely inserts a new fare rule, preventing duplicates
 
-CREATE TABLE IF NOT EXISTS TOLL_BOOTH (
-    booth_id INT PRIMARY KEY AUTO_INCREMENT,
-    booth_no INT NOT NULL,
-    plaza_id INT NOT NULL,
-    CONSTRAINT fk_plaza FOREIGN KEY (plaza_id)
-        REFERENCES TOLL_PLAZA(plaza_id) ON DELETE CASCADE
-);
+Triggers
+- tr_AuditFareChanges AFTER UPDATE ON FARE_RULES → writes old/new fare rows to FARE_RULES_AUDIT
+- tr_ValidateFareOnInsert BEFORE INSERT ON TOLL_TRANSACTION → validates fare correctness and rule existence
 
-CREATE TABLE IF NOT EXISTS VEHICLE (
-    plate_no VARCHAR(20) PRIMARY KEY,
-    type_id INT NOT NULL,
-    CONSTRAINT fk_vehicle_type FOREIGN KEY (type_id)
-        REFERENCES VEHICLE_TYPE(type_id) ON DELETE RESTRICT
-);
-
-CREATE TABLE IF NOT EXISTS FARE_RULES (
-    rule_id INT PRIMARY KEY AUTO_INCREMENT,
-    start_plaza_id INT NOT NULL,
-    destination_plaza_id INT NOT NULL,
-    type_id INT NOT NULL,
-    fare DECIMAL(10, 2) NOT NULL,
-    CONSTRAINT fk_fare_start_plaza FOREIGN KEY (start_plaza_id)
-        REFERENCES TOLL_PLAZA(plaza_id) ON DELETE CASCADE,
-    CONSTRAINT fk_fare_dest_plaza FOREIGN KEY (destination_plaza_id)
-        REFERENCES TOLL_PLAZA(plaza_id) ON DELETE CASCADE,
-    CONSTRAINT fk_fare_vehicle_type FOREIGN KEY (type_id)
-        REFERENCES VEHICLE_TYPE(type_id) ON DELETE CASCADE,
-    CONSTRAINT uq_fare UNIQUE (start_plaza_id, destination_plaza_id, type_id)
-);
-
-CREATE TABLE IF NOT EXISTS TOLL_TRANSACTION (
-    ticket_id INT PRIMARY KEY AUTO_INCREMENT,
-    plate_no VARCHAR(20) NOT NULL,
-    entry_time DATETIME NOT NULL,
-    start_booth_id INT NOT NULL,
-    destination_plaza_id INT NOT NULL,
-    payment_mode VARCHAR(50) NOT NULL,
-    fare_amount DECIMAL(10, 2) NOT NULL,
-    CONSTRAINT fk_trans_vehicle FOREIGN KEY (plate_no)
-        REFERENCES VEHICLE(plate_no) ON DELETE RESTRICT,
-    CONSTRAINT fk_trans_start_booth FOREIGN KEY (start_booth_id)
-        REFERENCES TOLL_BOOTH(booth_id) ON DELETE CASCADE,
-    CONSTRAINT fk_trans_dest_plaza FOREIGN KEY (destination_plaza_id)
-        REFERENCES TOLL_PLAZA(plaza_id) ON DELETE RESTRICT
-);
-```
-
-### Quick seed (optional)
-Insert a few types, plazas, booths, and fare rules for testing:
-```sql
-INSERT INTO VEHICLE_TYPE (type_name) VALUES ("Car"), ("Bus"), ("Truck")
-  ON DUPLICATE KEY UPDATE type_name=VALUES(type_name);
-
-INSERT INTO TOLL_PLAZA (name, location) VALUES
-  ("Alpha Plaza", "City A"),
-  ("Bravo Plaza", "City B"),
-  ("Charlie Plaza", "City C");
-
--- Booths: 2 per plaza
-INSERT INTO TOLL_BOOTH (booth_no, plaza_id) VALUES
-  (1, 1), (2, 1),
-  (1, 2), (2, 2),
-  (1, 3), (2, 3);
-
--- Fare rules: Alpha->Bravo for Car/Bus/Truck (example)
-INSERT INTO FARE_RULES (start_plaza_id, destination_plaza_id, type_id, fare) VALUES
-  (1, 2, 1, 120.00),
-  (1, 2, 2, 180.00),
-  (1, 2, 3, 250.00)
-ON DUPLICATE KEY UPDATE fare=VALUES(fare);
-```
+Note: Ensure your MySQL user has privileges to CREATE ROUTINE, TRIGGER, and CALL procedures.
 
 ## Install and run (Windows PowerShell)
 ```powershell
@@ -162,9 +93,9 @@ Open http://127.0.0.1:5000
    - Destination Plaza
    - Payment Mode (Cash / Card / UPI / FASTag)
 3. Submit. The app will:
-   - Upsert the vehicle into `VEHICLE(plate_no, type_id)`.
-   - Compute fare from `FARE_RULES`.
-   - Insert a completed `TOLL_TRANSACTION` row.
+  - CALL `sp_LogNewTransaction(plate_no, type_id, start_booth_id, destination_plaza_id, payment_mode)`
+  - The procedure upserts the vehicle, computes fare, and inserts the transaction
+  - The validation trigger blocks invalid fares or missing rules with a database error
 
 ## Routes
 - `/` (GET/POST): Live Toll Entry (pre-paid).
@@ -174,6 +105,13 @@ Open http://127.0.0.1:5000
 - `/plazas` (GET/POST + update/delete): Manage plazas and booths.
 - `/api/booths` (GET): Query booths by `plaza_id` (for dependent dropdowns).
 
+## Error handling
+- Database errors from procedures/triggers (e.g., duplicate fare rule, invalid fare, missing rule) are surfaced to the UI as error alerts.
+- If a procedure isn’t found, re-run the DB setup SQL and verify your DB_NAME and credentials in `.env`.
+
+## Optional: returning computed values to UI
+If you want to display the created `ticket_id` or computed `fare_amount` immediately after logging, you can add a final `SELECT` in `sp_LogNewTransaction` (e.g., `SELECT LAST_INSERT_ID() AS ticket_id, v_fare AS fare;`) and fetch it in Flask via `cursor.stored_results()`.
+
 ## Notes
 - `vehicles.html` and the vehicles CRUD routes are not used. Vehicle details are maintained automatically during entry via upsert.
 - `entry.html` and `exit.html` are deprecated legacy templates and not linked; safe to remove later.
@@ -181,5 +119,5 @@ Open http://127.0.0.1:5000
 
 ## Troubleshooting
 - MySQL connection errors: verify `.env` DB settings and that MySQL is running.
-- Fare rule not found: add the corresponding `(start_plaza_id, destination_plaza_id, type_id)` in `FARE_RULES`.
+- Fare rule not found / transaction blocked: add the corresponding `(start_plaza_id, destination_plaza_id, type_id)` in `FARE_RULES` or use the `/fares` page to insert via `sp_AddNewFareRule`.
 - Booth dropdown empty: ensure you created booths for your plazas.
