@@ -1,0 +1,4 @@
+/* Optional custom styles */
+.table code { color: #0d6efd; }
+.card-header { font-weight: 600; }
+.form-text { font-size: 0.8rem; }
