@@ -74,6 +74,85 @@ Triggers
 
 Note: Ensure your MySQL user has privileges to CREATE ROUTINE, TRIGGER, and CALL procedures.
 
+### Database objects: full reference and behavior
+
+Below is a concise reference of the MySQL objects used by this app. See `dbcode.sql` in the project root for the full definitions you can run as-is.
+
+#### Functions
+
+- fn_GetStartPlazaID(f_booth_id INT) → INT
+  - Purpose: Resolve the plaza for a given booth.
+  - Logic: SELECTs the `plaza_id` from `TOLL_BOOTH` where `booth_id = f_booth_id` and returns it.
+  - Returns: plaza_id (INT) if found; NULL when the booth doesn’t exist.
+  - Usage: Called by procedures and triggers to derive the start plaza from a booth.
+
+- fn_GetFare(f_start_plaza_id INT, f_destination_plaza_id INT, f_type_id INT) → DECIMAL(10,2)
+  - Purpose: Look up the fare for a route and vehicle type.
+  - Logic: SELECTs `fare` from `FARE_RULES` for the exact (start_plaza_id, destination_plaza_id, type_id).
+  - Returns: The fare when a matching rule exists; NULL if no fare rule is defined for that combination.
+  - Usage: Called by procedures and triggers for consistent fare computation.
+
+#### Procedures
+
+- sp_LogNewTransaction(
+  IN p_plate_no VARCHAR(20),
+  IN p_type_id INT,
+  IN p_start_booth_id INT,
+  IN p_destination_plaza_id INT,
+  IN p_payment_mode VARCHAR(50)
+  )
+  - Purpose: One-stop, authoritative way to record a completed, pre-paid transaction.
+  - Steps:
+    1) Upsert vehicle: INSERT `VEHICLE(plate_no, type_id)` with ON DUPLICATE KEY UPDATE.
+    2) Derive start plaza: v_start_plaza_id ← fn_GetStartPlazaID(p_start_booth_id).
+    3) Compute fare: v_fare ← fn_GetFare(v_start_plaza_id, p_destination_plaza_id, p_type_id).
+    4) Insert transaction: INSERT into `TOLL_TRANSACTION` with the computed fare.
+       - BEFORE INSERT trigger `tr_ValidateFareOnInsert` runs here and validates correctness.
+  - Error modes (surface back to Flask as errors):
+    - If no matching fare rule exists: trigger raises SQLSTATE '45000' with message 'No fare rule exists for this route. Transaction blocked.'
+    - If the computed fare doesn’t match `NEW.fare_amount` (defense-in-depth): trigger raises 'Invalid fare amount...'.
+    - Foreign key violations (e.g., invalid booth/plaza) will also raise errors.
+  - Optional: You can append a final SELECT (e.g., `SELECT LAST_INSERT_ID() AS ticket_id, v_fare AS fare;`) to return values to the app.
+
+- sp_AddNewFareRule(
+  IN p_start_plaza_id INT,
+  IN p_dest_plaza_id INT,
+  IN p_type_id INT,
+  IN p_fare DECIMAL(10,2)
+  )
+  - Purpose: Safely add a new fare rule, preventing duplicates.
+  - Logic:
+    - COUNT(*) checks if a rule already exists for (start, destination, type).
+    - If none, INSERT into `FARE_RULES`.
+    - Else, SIGNAL SQLSTATE '45000' with message 'This fare rule already exists.'
+  - Trigger interaction: Later updates to a rule’s `fare` are captured by `tr_AuditFareChanges`.
+
+#### Triggers
+
+- tr_AuditFareChanges (AFTER UPDATE ON FARE_RULES)
+  - Purpose: Audit fare modifications.
+  - Logic: If `OLD.fare != NEW.fare`, INSERT a row into `FARE_RULES_AUDIT` recording `rule_id`, `old_fare`, `new_fare`, `changed_by` (via `USER()`), and `changed_at`.
+  - Effect: Maintains a historical ledger of fare changes for compliance and analysis.
+
+- tr_ValidateFareOnInsert (BEFORE INSERT ON TOLL_TRANSACTION)
+  - Purpose: Enforce fare integrity on transactions.
+  - Logic:
+    - v_start_plaza_id ← fn_GetStartPlazaID(NEW.start_booth_id)
+    - v_type_id ← SELECT type_id FROM VEHICLE WHERE plate_no = NEW.plate_no
+    - v_correct_fare ← fn_GetFare(v_start_plaza_id, NEW.destination_plaza_id, v_type_id)
+    - If v_correct_fare IS NULL ⇒ SIGNAL 'No fare rule exists for this route. Transaction blocked.'
+    - Else if NEW.fare_amount != v_correct_fare ⇒ SIGNAL 'Invalid fare amount...'
+  - Effect: Even if an application attempts a wrong insert, the trigger blocks it, ensuring DB remains the source of truth.
+
+#### Example usage (SQL)
+
+- Log a transaction
+  - CALL sp_LogNewTransaction('KA-01-AB-1234', 1, 1, 3, 'FASTag');
+
+- Add a fare rule (via procedure)
+  - CALL sp_AddNewFareRule(1, 2, 1, 50.00);
+  - If the (1,2,1) rule already exists, the procedure raises an error with SQLSTATE '45000'.
+
 ## Install and run (Windows PowerShell)
 ```powershell
 cd C:\Users\bhanu\OneDrive\Desktop\SEM_5\DBMS\Prj\toll-plaza-project
